@@ -3,5 +3,5 @@
 version = 4
 
 [[package]]
-name = "kalman-filter"
+name = "robo-kalman-filter"
 version = "0.1.0"
