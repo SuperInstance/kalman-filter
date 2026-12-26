@@ -1,7 +1,9 @@
 //! Extended Kalman Filter (EKF) for nonlinear systems.
 
-use crate::state::StateVector;
 use crate::covariance::CovarianceMatrix;
+use crate::linalg::{self, add, mul, shape, symmetrise, transpose, vector, MAX_DIM};
+use crate::state::StateVector;
+use crate::KalmanError;
 
 /// Function type for state transition f(x)
 pub type StateFn = fn(&StateVector) -> StateVector;
@@ -44,7 +46,12 @@ impl ExtendedKalmanFilter {
         hj: JacobianFn,
     ) -> Self {
         Self {
-            n, m, f, h, fj, hj,
+            n,
+            m,
+            f,
+            h,
+            fj,
+            hj,
             Q: CovarianceMatrix::identity(n),
             R: CovarianceMatrix::identity(m),
             x: StateVector::zeros(n),
@@ -52,138 +59,59 @@ impl ExtendedKalmanFilter {
         }
     }
 
+    fn check(&self) -> Result<(), KalmanError> {
+        let (n, m) = (self.n, self.m);
+        if n == 0 || m == 0 || n > MAX_DIM || m > MAX_DIM {
+            return Err(KalmanError::Invalid("dimension out of range"));
+        }
+        shape(&self.Q.data, n, n, "Q must be n x n")?;
+        shape(&self.R.data, m, m, "R must be m x m")?;
+        shape(&self.P.data, n, n, "P must be n x n")?;
+        vector(&self.x.data, n, "x must have n values")
+    }
+
     /// Predict step: propagate nonlinear state and linearized covariance.
-    pub fn predict(&mut self) {
-        // x = f(x)
-        self.x = (self.f)(&self.x);
-
-        // F = Jacobian of f at x
+    pub fn predict(&mut self) -> Result<(), KalmanError> {
+        self.check()?;
+        // The Jacobian belongs at the estimate before the step.
         let fj = (self.fj)(&self.x);
-        let fj_cov = CovarianceMatrix { data: fj, n: self.n };
-        let ft = fj_cov.transpose();
-
-        // P = F * P * F^T + Q
-        let fp = fj_cov.mul_cov(&self.P);
-        let fpft = fp.mul_cov(&ft);
-        self.P = fpft.add(&self.Q);
+        shape(&fj, self.n, self.n, "the Jacobian of f must be n x n")?;
+        let x = (self.f)(&self.x);
+        vector(&x.data, self.n, "f must return n finite values")?;
+        let mut p = add(&mul(&mul(&fj, &self.P.data), &transpose(&fj)), &self.Q.data);
+        symmetrise(&mut p);
+        linalg::finite(&x.data, &p)?;
+        self.x = x;
+        self.P.data = p;
+        self.P.n = self.n;
+        Ok(())
     }
 
     /// Update step with measurement.
-    pub fn update(&mut self, z: &StateVector) {
+    pub fn update(&mut self, z: &StateVector) -> Result<(), KalmanError> {
+        self.check()?;
+        vector(&z.data, self.m, "z must have m values")?;
         let hj = (self.hj)(&self.x);
-
-        // y = z - h(x)
+        shape(&hj, self.m, self.n, "the Jacobian of h must be m x n")?;
         let hx = (self.h)(&self.x);
-        let y: Vec<f64> = z.data.iter().zip(hx.data.iter())
-            .map(|(zi, hxi)| zi - hxi)
-            .collect();
-
-        // HT = transpose of H (n x m)
-        let mut ht = vec![vec![0.0; self.m]; self.n];
-        for i in 0..self.m {
-            for j in 0..self.n {
-                ht[j][i] = hj[i][j];
-            }
-        }
-
-        // P*HT (n x m)
-        let pht = self.P.mul_matrix(&ht);
-
-        // S = H * P * H^T + R (m x m)
-        let mut hph = vec![vec![0.0; self.m]; self.m];
-        for i in 0..self.m {
-            for j in 0..self.m {
-                for k in 0..self.n {
-                    hph[i][j] += hj[i][k] * pht.data[k][j];
-                }
-            }
-        }
-        for i in 0..self.m {
-            for j in 0..self.m {
-                hph[i][j] += self.R.data[i][j];
-            }
-        }
-
-        // K = P * H^T * S^-1 (n x m)
-        let s_inv = invert_matrix_ekf(&hph, self.m);
-        let mut k = vec![vec![0.0; self.m]; self.n];
-        for i in 0..self.n {
-            for j in 0..self.m {
-                for l in 0..self.m {
-                    k[i][j] += pht.data[i][l] * s_inv[l][j];
-                }
-            }
-        }
-
-        // x = x + K * y
-        for i in 0..self.n {
-            for j in 0..self.m {
-                self.x.data[i] += k[i][j] * y[j];
-            }
-        }
-
-        // P = (I - K * H) * P
-        let mut kh = vec![vec![0.0; self.n]; self.n];
-        for i in 0..self.n {
-            for j in 0..self.n {
-                for l in 0..self.m {
-                    kh[i][j] += k[i][l] * hj[l][j];
-                }
-            }
-        }
-        let mut ikh = vec![vec![0.0; self.n]; self.n];
-        for i in 0..self.n {
-            for j in 0..self.n {
-                ikh[i][j] = if i == j { 1.0 } else { 0.0 } - kh[i][j];
-            }
-        }
-        let mut new_p = vec![vec![0.0; self.n]; self.n];
-        for i in 0..self.n {
-            for j in 0..self.n {
-                for l in 0..self.n {
-                    new_p[i][j] += ikh[i][l] * self.P.data[l][j];
-                }
-            }
-        }
-        self.P = CovarianceMatrix { data: new_p, n: self.n };
+        vector(&hx.data, self.m, "h must return m finite values")?;
+        let innovation: Vec<f64> = z.data.iter().zip(&hx.data).map(|(z, h)| z - h).collect();
+        let (x, p) = linalg::correct(&self.x.data, &self.P.data, &hj, &self.R.data, &innovation)?;
+        self.x.data = x;
+        self.P.data = p;
+        self.P.n = self.n;
+        Ok(())
     }
 
-    /// Full EKF step.
-    pub fn step(&mut self, z: &StateVector) {
-        self.predict();
-        self.update(z);
-    }
-}
-
-fn invert_matrix_ekf(m: &[Vec<f64>], n: usize) -> Vec<Vec<f64>> {
-    let mut aug = vec![vec![0.0; 2 * n]; n];
-    for i in 0..n {
-        for j in 0..n {
-            aug[i][j] = m[i][j];
+    /// Full EKF step. An error in either part leaves the filter unchanged.
+    pub fn step(&mut self, z: &StateVector) -> Result<(), KalmanError> {
+        let before = (self.x.clone(), self.P.clone());
+        let done = self.predict().and_then(|()| self.update(z));
+        if done.is_err() {
+            (self.x, self.P) = before;
         }
-        aug[i][n + i] = 1.0;
+        done
     }
-    for col in 0..n {
-        let pivot = aug[col][col];
-        if pivot.abs() < 1e-12 { continue; }
-        for j in 0..2 * n {
-            aug[col][j] /= pivot;
-        }
-        for row in 0..n {
-            if row == col { continue; }
-            let factor = aug[row][col];
-            for j in 0..2 * n {
-                aug[row][j] -= factor * aug[col][j];
-            }
-        }
-    }
-    let mut inv = vec![vec![0.0; n]; n];
-    for i in 0..n {
-        for j in 0..n {
-            inv[i][j] = aug[i][n + j];
-        }
-    }
-    inv
 }
 
 #[cfg(test)]
@@ -213,9 +141,13 @@ mod tests {
         for i in 0..50 {
             let true_pos = (i as f64) * 0.1;
             let z = StateVector::from_vec(vec![true_pos + 0.1 * (i as f64 * 0.3).sin()]);
-            ekf.step(&z);
+            ekf.step(&z).unwrap();
         }
-        assert!((ekf.x.data[1] - 1.0).abs() < 1.0, "velocity est: {}", ekf.x.data[1]);
+        assert!(
+            (ekf.x.data[1] - 1.0).abs() < 1.0,
+            "velocity est: {}",
+            ekf.x.data[1]
+        );
     }
 
     #[test]
@@ -260,7 +192,7 @@ mod tests {
             let px = t.cos() + 0.05 * (t * 3.0).sin();
             let py = t.sin() + 0.05 * (t * 2.0).cos();
             let z = StateVector::from_vec(vec![px, py]);
-            ekf.step(&z);
+            ekf.step(&z).unwrap();
         }
         // Should track roughly
         assert!(ekf.x.data[0].abs() < 5.0);
@@ -273,7 +205,7 @@ mod tests {
         ekf.Q = CovarianceMatrix::from_elem(2, 0.1);
         ekf.R = CovarianceMatrix::from_elem(1, 0.1);
         let p0 = ekf.P.data[0][0];
-        ekf.predict();
+        ekf.predict().unwrap();
         assert!(ekf.P.data[0][0] > p0);
     }
 
@@ -284,7 +216,7 @@ mod tests {
         ekf.P = CovarianceMatrix::from_elem(2, 10.0);
         let p_before = ekf.P.data[0][0];
         let z = StateVector::from_vec(vec![1.0]);
-        ekf.update(&z);
+        ekf.update(&z).unwrap();
         assert!(ekf.P.data[0][0] < p_before);
     }
 
@@ -299,8 +231,12 @@ mod tests {
         for i in 0..100 {
             let true_pos = true_vel * (i as f64) * 0.1;
             let z = StateVector::from_vec(vec![true_pos]);
-            ekf.step(&z);
+            ekf.step(&z).unwrap();
         }
-        assert!((ekf.x.data[1] - true_vel).abs() < 1.0, "vel est: {}", ekf.x.data[1]);
+        assert!(
+            (ekf.x.data[1] - true_vel).abs() < 1.0,
+            "vel est: {}",
+            ekf.x.data[1]
+        );
     }
 }

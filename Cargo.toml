@@ -1,6 +1,6 @@
 [package]
 name = "robo-kalman-filter"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Kalman filter, extended Kalman filter, and unscented Kalman filter for state estimation"
 license = "MIT"
@@ -8,5 +8,6 @@ repository = "https://github.com/SuperInstance/kalman-filter"
 keywords = ["kalman", "filter", "estimation", "robotics", "state"]
 categories = ["science::robotics", "algorithms"]
 readme = "README.md"
+exclude = ["AGENT.md", "memory/", "CLAUDE.md", "target/"]
 
 [dependencies]

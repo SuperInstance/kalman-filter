@@ -27,22 +27,43 @@ impl StateVector {
         self.data.iter().map(|x| x * x).sum::<f64>().sqrt()
     }
 
-    /// Dot product.
+    /// Dot product. NaN if the dimensions differ.
     pub fn dot(&self, other: &StateVector) -> f64 {
-        self.data.iter().zip(other.data.iter()).map(|(a, b)| a * b).sum()
+        if self.dim() != other.dim() {
+            return f64::NAN;
+        }
+        self.data
+            .iter()
+            .zip(other.data.iter())
+            .map(|(a, b)| a * b)
+            .sum()
     }
 
     /// Element-wise addition.
     pub fn add(&self, other: &StateVector) -> StateVector {
+        if self.dim() != other.dim() {
+            return StateVector::from_vec(vec![f64::NAN; self.dim().max(other.dim())]);
+        }
         StateVector::from_vec(
-            self.data.iter().zip(other.data.iter()).map(|(a, b)| a + b).collect()
+            self.data
+                .iter()
+                .zip(other.data.iter())
+                .map(|(a, b)| a + b)
+                .collect(),
         )
     }
 
     /// Element-wise subtraction.
     pub fn sub(&self, other: &StateVector) -> StateVector {
+        if self.dim() != other.dim() {
+            return StateVector::from_vec(vec![f64::NAN; self.dim().max(other.dim())]);
+        }
         StateVector::from_vec(
-            self.data.iter().zip(other.data.iter()).map(|(a, b)| a - b).collect()
+            self.data
+                .iter()
+                .zip(other.data.iter())
+                .map(|(a, b)| a - b)
+                .collect(),
         )
     }
 
